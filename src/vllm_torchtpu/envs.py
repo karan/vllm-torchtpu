@@ -1120,10 +1120,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
-    # Run both attention matmuls in 8-bit when the KV cache is fp8: quantize Q
-    # with the layer's q scale (QK) and cast softmax P to the KV dtype (PV).
-    # Changes numerics; off by default. Only the batched RPA kernel
-    # (--attention-backend CUSTOM, head_size != 64, no PCP/DCP) supports it.
+    # Run both attention matmuls in 8-bit when the KV cache is float8_e4m3fn:
+    # quantize Q with the layer's q scale (QK) and cast softmax P to the KV
+    # dtype (PV). Changes numerics; off by default. Applies only to batched RPA
+    # (--attention-backend CUSTOM, head_size != 64, no PCP/DCP/bundled KV);
+    # other FP8 attention paths (fp8_e5m2 KV, RPA v3, head_size == 64, PCP,
+    # DCP, bundled block-major, MLA) warn once and run unchanged.
     "VLLM_TPU_ATTN_W8A8": env_bool("VLLM_TPU_ATTN_W8A8", default=False),
     # With DefaultModelLoader (dense and MoE models), evict the host page cache
     # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner

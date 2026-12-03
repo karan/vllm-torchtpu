@@ -457,6 +457,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             "updated_kv_cache does not match expected_kv_cache",
         )
         self.assertEqual(output.shape[-1], head_dim)
+        return output
 
     @parameterized.product(
         dtype=[jnp.float32, jnp.bfloat16],
@@ -618,26 +619,51 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
         q_scale=[0.5, 1.0],
+        distribution=[(0, 0, 4), (2, 2, 4)],
     )
-    def test_ragged_paged_attention_w8a8(self, kv_dtype, kv_layout, q_scale):
+    def test_ragged_paged_attention_w8a8(
+        self, kv_dtype, kv_layout, q_scale, distribution
+    ):
         # w8a8: q is quantized via q_scale (qk) and p is cast to the kv dtype
-        # (pv, quantize_p). The reference keeps p in f32, so this checks that
-        # the p cast stays within the 8-bit tolerance.
+        # (pv, quantize_p). The reference casts the normalized softmax to
+        # v.dtype; running quantize_p=False on the same inputs also confirms
+        # the flag reaches the kernel through wrapper.py.
         if not jtu.is_device_tpu_at_least(version=5):
             self.skipTest("Expect TPUv5+")
-        self._test_ragged_paged_attention(
-            [(192, 328), (128, 180), (64, 255), (1, 600)],
+        seq_lens = [(1, 600), (1, 255), (192, 328), (128, 180)]
+        dist = jnp.array(distribution, dtype=jnp.int32)
+        common_kwargs = dict(
+            q_scale=q_scale,
+            k_scale=0.5,
+            v_scale=0.5,
+            kv_layout=kv_layout,
+            distribution=dist,
+        )
+        out_on = self._test_ragged_paged_attention(
+            seq_lens,
             (32, 8),
             128,
             16,
             jnp.bfloat16,
             kv_dtype,
             1000,
-            q_scale=q_scale,
-            k_scale=0.5,
-            v_scale=0.5,
-            kv_layout=kv_layout,
             quantize_p=True,
+            **common_kwargs,
+        )
+        out_off = self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            kv_dtype,
+            1000,
+            quantize_p=False,
+            **common_kwargs,
+        )
+        self.assertFalse(
+            jnp.array_equal(out_on, out_off).item(),
+            "quantize_p=True produced bitwise-identical output to quantize_p=False",
         )
 
     @parameterized.product(

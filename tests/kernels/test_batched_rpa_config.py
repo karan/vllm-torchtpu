@@ -14,12 +14,18 @@
 """Tests for batched RPA config and block size calculations across TPU generations."""
 
 import dataclasses
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa.flash_attention import (
+    flash_attention_pv,
+)
 
 
 def _create_mock_tpu_info(
@@ -246,3 +252,166 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+def _pv_cfgs(quantize_p, kv_layout):
+    # flash_attention_pv only reads these fields.
+    return SimpleNamespace(
+        serve=SimpleNamespace(
+            per_token_scale=False,
+            quantize_p=quantize_p,
+            kv_layout=kv_layout,
+            dtype_out=jnp.float32,
+            scale_v=None,
+        ),
+        block=SimpleNamespace(batch_size=1),
+        fuse_accum=False,
+    )
+
+
+def _run_pv(quantize_p, kv_layout, p, v):
+    o_prev = jnp.zeros((p.shape[1], p.shape[2], 128), jnp.float32)
+    alpha = [jnp.ones((p.shape[1], p.shape[2], 128), jnp.float32)]
+    o_next, _ = flash_attention_pv(
+        p,
+        v,
+        alpha,
+        o_prev,
+        step=0,
+        is_last_k=np.zeros((1, 1), dtype=bool),
+        cfgs=_pv_cfgs(quantize_p, kv_layout),
+    )
+    return o_next[0]
+
+
+@pytest.mark.parametrize(
+    "kv_layout",
+    [configs.KVLayout.HEAD_ALONG_SUBLANE, configs.KVLayout.SEQ_ALONG_LANE],
+)
+@pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.float8_e5m2])
+def test_quantize_p_casts_p_to_kv_dtype_before_pv(kv_layout, kv_dtype):
+    kp, kv = jax.random.split(jax.random.key(0))
+    p = jax.random.uniform(kp, (1, 2, 8, 128), jnp.float32)  # [B, KV, TQ, S]
+    v_f32 = jax.random.uniform(kv, (1, 2, 128, 128), jnp.float32)  # [B, KV, S, H]
+    if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        v_f32 = v_f32.swapaxes(-1, -2)  # [B, KV, H, S]
+        eq = "kts,khs->kth"
+    else:
+        eq = "kts,ksh->kth"
+    v = v_f32.astype(kv_dtype)
+    v_up = v.astype(jnp.float32)[0]
+
+    exact = jnp.einsum(eq, p[0], v_up)
+    p_cast = p.astype(kv_dtype).astype(jnp.float32)[0]
+    expected_w8a8 = jnp.einsum(eq, p_cast, v_up)
+
+    off = _run_pv(False, kv_layout, p, v)
+    on = _run_pv(True, kv_layout, p, v)
+
+    # Off: p stays f32, identical to the f32 reference.
+    np.testing.assert_allclose(off, exact, rtol=1e-5, atol=1e-5)
+    # On: p is cast to the kv dtype first, so it matches the cast reference ...
+    np.testing.assert_allclose(on, expected_w8a8, rtol=1e-5, atol=1e-5)
+    # ... and differs from the f32 path by the p rounding error only.
+    assert not np.allclose(on, off, rtol=1e-6, atol=0)
+    np.testing.assert_allclose(on, off, rtol=0.1, atol=0.5)
+
+
+def _validate_with_quantize_p(
+    dtype_kv,
+    *,
+    quantize_p: bool | None = True,
+    per_token_scale: bool = False,
+    kv_layout: configs.KVLayout = configs.KVLayout.SEQ_ALONG_LANE,
+):
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=2,
+        head_dim=128,
+        mask_value=-1e9,
+    )
+    serve_kwargs: dict = dict(
+        num_seqs=4,
+        page_size=128,
+        total_q_tokens=4,
+        num_page_indices=32,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=dtype_kv,
+        dtype_out=jnp.bfloat16,
+        kv_layout=kv_layout,
+        per_token_scale=per_token_scale,
+        per_token_scale_dtype=jnp.float32 if per_token_scale else None,
+    )
+    if quantize_p is not None:
+        serve_kwargs["quantize_p"] = quantize_p
+    serve_cfg = configs.ServingConfigs(**serve_kwargs)
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=4),
+        model=model_cfg,
+        serve=serve_cfg,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=64 * 1024 * 1024,
+    )
+    kv_head_dim = 64 if dtype_kv == jnp.uint8 else 128
+    q = jnp.zeros((4, 8, 128), dtype=jnp.bfloat16)
+    kv = jnp.zeros((4, 2, kv_head_dim), dtype=dtype_kv)
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        kv_cache_shape = (
+            (
+                8,
+                model_cfg.num_kv_heads * 2,
+                cfgs.aligned_kv_head_dim // serve_cfg.packing_kv,
+                serve_cfg.packing_kv,
+                serve_cfg.page_size,
+            )
+            if kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+            else (
+                8,
+                serve_cfg.page_size,
+                cfgs.aligned_num_kv_heads_x2 // serve_cfg.packing_kv,
+                serve_cfg.packing_kv,
+                cfgs.aligned_kv_head_dim,
+            )
+        )
+        kv_cache = jnp.zeros(kv_cache_shape, dtype=dtype_kv)
+        cfgs.validate_inputs(
+            q,
+            kv,
+            kv,
+            kv_cache,
+            jnp.ones((4,), dtype=jnp.int32),
+            jnp.arange(32, dtype=jnp.int32),
+            jnp.arange(5, dtype=jnp.int32),
+            jnp.array([4, 4, 4], dtype=jnp.int32),
+        )
+
+
+@pytest.mark.parametrize("dtype_kv", [jnp.float8_e4m3fn, jnp.float8_e5m2])
+def test_validate_inputs_accepts_quantize_p_for_8bit_float_kv(dtype_kv):
+    _validate_with_quantize_p(dtype_kv, quantize_p=True)
+
+
+@pytest.mark.parametrize(
+    "dtype_kv",
+    [jnp.uint8, jnp.int8, jnp.bfloat16, jnp.float16, jnp.float32],
+)
+def test_validate_inputs_rejects_quantize_p_for_non_fp8_kv(dtype_kv):
+    with pytest.raises(ValueError, match="8-bit floating dtype_kv"):
+        _validate_with_quantize_p(dtype_kv, quantize_p=True)
+
+
+def test_validate_inputs_rejects_quantize_p_with_per_token_scale():
+    with pytest.raises(ValueError, match="per_token_scale"):
+        _validate_with_quantize_p(
+            jnp.float8_e4m3fn, quantize_p=True, per_token_scale=True
+        )
+
+
+def test_validate_inputs_quantize_p_defaults_off():
+    # Omitting quantize_p accepts non-fp8 KV and per_token_scale because it
+    # defaults to False.
+    _validate_with_quantize_p(jnp.bfloat16, quantize_p=None)
+    _validate_with_quantize_p(jnp.float8_e4m3fn, quantize_p=None, per_token_scale=True)

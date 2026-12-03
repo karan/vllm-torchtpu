@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
@@ -24,8 +25,11 @@ from vllm_torchtpu.layers.adapter import attention as attention_mod
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
     PallasBatchedRPAAttentionBackendImpl,
+    PallasMLAttentionBackendImpl,
     _pallas_rpa_kernel_batched,
 )
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -68,11 +72,11 @@ def _make_impl(cls, kv_cache_dtype, head_size=128):
 
 
 def _layer(q_scale=0.25):
-    layer = MagicMock()
-    layer._q_scale_float = q_scale
-    layer._k_scale_float = 0.5
-    layer._v_scale_float = 0.5
-    return layer
+    return SimpleNamespace(
+        _q_scale_float=q_scale,
+        _k_scale_float=0.5,
+        _v_scale_float=0.5,
+    )
 
 
 def _record_builds(monkeypatch):
@@ -80,10 +84,42 @@ def _record_builds(monkeypatch):
 
     def fake_build(self, q_scale, k_scale, v_scale, **kwargs):
         calls.append({"q_scale": q_scale, **kwargs})
-        return MagicMock()
+
+        def fake_kernel(*args):
+            return torch.zeros_like(args[1])
+
+        return fake_kernel
 
     monkeypatch.setattr(PallasAttentionBackendImpl, "_build_rpa_kernel", fake_build)
+    monkeypatch.setattr(
+        attention_mod, "synchronize_tensors", lambda *_args, **_kwargs: None
+    )
     return calls
+
+
+def _tensors():
+    query = torch.ones(3, 2, 128)
+    key = torch.ones(3, 1, 128)
+    value = torch.ones(3, 1, 128)
+    kv_cache = torch.zeros(8, 16, 1, 4, 128, dtype=torch.float8_e4m3fn)
+    return query, key, value, kv_cache
+
+
+def _metadata(*, pcp_streaming=False):
+    layout_kwargs = {}
+    if pcp_streaming:
+        layout_kwargs = {
+            "sequence_layout_kind": SequenceLayoutKind.PARTIAL.value,
+            "sequence_layout_protocol": "pcp_streaming",
+        }
+    return AttentionMetadata(
+        input_positions=torch.arange(3, dtype=torch.int32),
+        block_tables=torch.zeros(2, 4, dtype=torch.int32),
+        seq_lens=torch.tensor([3, 0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 3, 3], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        **layout_kwargs,
+    )
 
 
 def _initialize(impl, layer, **config_kwargs):
@@ -94,19 +130,27 @@ def _initialize(impl, layer, **config_kwargs):
 
 
 @pytest.mark.parametrize(
-    ("flag", "kv_cache_dtype", "expect_w8a8"),
+    ("flag", "kv_cache_dtype", "expect_w8a8", "expect_warn"),
     [
-        ("1", "fp8", True),
-        ("1", "fp8_e5m2", True),
-        ("1", "bfloat16", False),
-        ("0", "fp8", False),
+        ("1", "fp8", True, False),
+        ("1", "fp8_e4m3", True, False),
+        ("1", "fp8_e5m2", False, True),
+        ("1", "bfloat16", False, False),
+        ("0", "fp8", False, False),
     ],
 )
-def test_batched_impl_passes_w8a8_only_with_flag_and_fp8_kv(
-    monkeypatch, cpu_vllm_config_context, flag, kv_cache_dtype, expect_w8a8
+def test_batched_impl_passes_w8a8_only_with_flag_and_e4m3_kv(
+    monkeypatch,
+    cpu_vllm_config_context,
+    flag,
+    kv_cache_dtype,
+    expect_w8a8,
+    expect_warn,
 ):
     monkeypatch.setenv("VLLM_TPU_ATTN_W8A8", flag)
     calls = _record_builds(monkeypatch)
+    warn = MagicMock()
+    monkeypatch.setattr(attention_mod.logger, "warning_once", warn)
     impl = _make_impl(PallasBatchedRPAAttentionBackendImpl, kv_cache_dtype)
 
     _initialize(impl, _layer(q_scale=0.25))
@@ -116,9 +160,99 @@ def test_batched_impl_passes_w8a8_only_with_flag_and_fp8_kv(
         assert calls[0]["q_scale"] == 0.25
         assert calls[0]["quantize_p"] is True
     else:
-        # Flag off or bf16 KV: the call matches main exactly.
+        # Flag off, non-e4m3 FP8, or bf16 KV: the call matches main exactly.
         assert calls[0]["q_scale"] is None
         assert "quantize_p" not in calls[0]
+    if expect_warn:
+        warn.assert_called_once()
+        assert "VLLM_TPU_ATTN_W8A8" in warn.call_args.args[0]
+    else:
+        warn.assert_not_called()
+
+
+def test_forward_passes_same_w8a8_args_as_initialize_kernel(
+    monkeypatch, cpu_vllm_config_context
+):
+    monkeypatch.setenv("VLLM_TPU_ATTN_W8A8", "1")
+    calls = _record_builds(monkeypatch)
+    impl = _make_impl(PallasBatchedRPAAttentionBackendImpl, "fp8_e4m3")
+    layer = _layer(q_scale=0.25)
+    query, key, value, kv_cache = _tensors()
+    metadata = _metadata(pcp_streaming=False)
+
+    with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()):
+        impl.initialize_kernel(layer)
+        outputs = impl.forward(layer, query, key, value, kv_cache, metadata)
+
+    assert outputs.shape == query.shape
+    assert len(calls) == 2
+    assert calls[0]["q_scale"] == 0.25
+    assert calls[0]["quantize_p"] is True
+    assert calls[1]["q_scale"] == calls[0]["q_scale"]
+    assert calls[1]["quantize_p"] is True
+
+
+def test_forward_pcp_streaming_passes_neither_q_scale_nor_quantize_p(
+    monkeypatch, cpu_vllm_config_context
+):
+    monkeypatch.setenv("VLLM_TPU_ATTN_W8A8", "1")
+    calls = _record_builds(monkeypatch)
+    warn = MagicMock()
+    monkeypatch.setattr(attention_mod.logger, "warning_once", warn)
+    impl = _make_impl(PallasBatchedRPAAttentionBackendImpl, "fp8_e4m3")
+    layer = _layer(q_scale=0.25)
+    query, key, value, kv_cache = _tensors()
+    metadata = _metadata(pcp_streaming=True)
+
+    with set_vllm_model_wrapper_context(
+        mesh=_mesh(), vllm_config=_vllm_config(pcp_size=2)
+    ):
+        impl.initialize_kernel(layer)
+        outputs = impl.forward(layer, query, key, value, kv_cache, metadata)
+
+    assert outputs.shape == query.shape
+    assert len(calls) == 2
+    assert calls[1]["use_pcp_streaming"] is True
+    assert calls[1]["q_scale"] is None
+    assert "quantize_p" not in calls[1]
+    warn.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("flag", "kv_cache_dtype", "expect_warn"),
+    [
+        ("1", "fp8", True),
+        ("1", "fp8_e5m2", True),
+        ("1", "bfloat16", False),
+        ("0", "fp8", False),
+    ],
+)
+def test_mla_impl_warns_when_w8a8_set_with_fp8_kv(
+    monkeypatch, cpu_vllm_config_context, flag, kv_cache_dtype, expect_warn
+):
+    monkeypatch.setenv("VLLM_TPU_ATTN_W8A8", flag)
+    warn = MagicMock()
+    monkeypatch.setattr(attention_mod.logger, "warning_once", warn)
+
+    PallasMLAttentionBackendImpl(
+        num_heads=2,
+        head_size=128,
+        scale=1.0,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype=kv_cache_dtype,
+        logits_soft_cap=None,
+        attn_type="decoder",
+        kv_sharing_target_layer_name=None,
+    )
+
+    if expect_warn:
+        warn.assert_called_once()
+        assert "VLLM_TPU_ATTN_W8A8" in warn.call_args.args[0]
+        assert warn.call_args.args[1] == "MLA"
+    else:
+        warn.assert_not_called()
 
 
 @pytest.mark.parametrize("q_scale", [None, 0.0])

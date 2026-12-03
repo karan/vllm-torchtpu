@@ -620,6 +620,21 @@ class RpaConfigs:
                     " True."
                 )
 
+        if self.serve.quantize_p:
+            if self.serve.per_token_scale:
+                raise ValueError(
+                    "quantize_p=True is not supported when per_token_scale is True."
+                )
+            kv_dtype = jnp.dtype(self.serve.dtype_kv)
+            if not (
+                jnp.issubdtype(kv_dtype, jnp.floating)
+                and jax.dtypes.itemsize_bits(kv_dtype) == 8
+            ):
+                raise ValueError(
+                    "quantize_p=True requires an 8-bit floating dtype_kv, "
+                    f"but got {kv_dtype}."
+                )
+
         if not (
             jnp.int32
             == kv_lens.dtype

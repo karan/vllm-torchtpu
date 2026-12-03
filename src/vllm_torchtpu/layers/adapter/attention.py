@@ -1475,8 +1475,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
     @staticmethod
     def _layer_q_scale(layer: AttentionLayer) -> float:
-        """The layer's static q scale, or 1.0 if it has none."""
-        q_scale = getattr(layer, "_q_scale_float", None)
+        """The layer's static q scale, or 1.0 if unset/zero."""
+        q_scale = layer._q_scale_float
+        # Guard against 0.0/None so the kernel never divides Q by zero.
         if not q_scale:
             return 1.0
         return float(q_scale)
@@ -1589,7 +1590,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
             return
 
         if w8a8_requested:
-            if self._w8a8_kernel_supported():
+            if self.kv_cache_quantized_dtype != torch.float8_e4m3fn:
+                # Rounding P to e5m2 (2 mantissa bits) has not been evaluated.
+                self._warn_w8a8_unsupported(
+                    f"KV cache dtype {self.kv_cache_quantized_dtype} "
+                    "(only float8_e4m3fn is supported)"
+                )
+            elif self._w8a8_kernel_supported():
                 self._w8a8_q_scale = self._layer_q_scale(layer)
                 self._w8a8_quantize_p = True
             else:
@@ -2201,6 +2208,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         self.non_causal_multi_token_decode = bool(
             kwargs.get("non_causal_multi_token_decode", False)
         )
+
+        if envs.VLLM_TPU_ATTN_W8A8 and _is_fp8_kv_cache_dtype(kv_cache_dtype):
+            PallasAttentionBackendImpl._warn_w8a8_unsupported("MLA")
 
         parallel_config = getattr(
             get_current_vllm_config_or_none(), "parallel_config", None
