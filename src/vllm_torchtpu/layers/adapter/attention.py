@@ -555,9 +555,15 @@ def _pallas_rpa_kernel_batched(
     decode_query_size: int = 1,
     block_major: bool = False,
     subpage_split: int = 1,
+    quantize_p: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
+    rpa_kwargs: dict[str, Any] = {}
+    if decode_query_size > 1:
+        rpa_kwargs["decode_query_size"] = decode_query_size
+    if quantize_p:
+        rpa_kwargs["quantize_p"] = True
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -575,10 +581,8 @@ def _pallas_rpa_kernel_batched(
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
         rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
+            functools.partial(ragged_paged_attention_batched, **rpa_kwargs)
+            if rpa_kwargs
             else ragged_paged_attention_batched
         ),
         sm_scale=sm_scale,
@@ -903,7 +907,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
     _kernel_instance_counter = 0
     # Registry of shared custom ops keyed to avoid registering duplicate Pallas
     # kernels for layers with identical configs.
-    # Mapping of (sliding_window, mesh, q_scale, k_scale, v_scale) -> custom op
+    # Mapping of (sliding_window, mesh, q_scale, k_scale, v_scale, ...,
+    # quantize_p) -> custom op
     _kernel_registry: dict = {}
 
     # Each Impl subclass points at its own RPA kernel entry function. Wrapped
@@ -1013,6 +1018,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._bm_region: tuple[int, BlockMajorPoolLayout] | None = None
         # Kernel pages per manager block for this layer in a shared 4D pool.
         self._subpage_split = 1
+        # (q_scale, quantize_p) for the layer-major kernel under
+        # VLLM_TPU_ATTN_W8A8. Resolved by initialize_kernel(); forward() passes
+        # the same values so it hits the prebuilt kernel.
+        self._w8a8_q_scale: float | None = None
+        self._w8a8_quantize_p = False
 
     def set_subpage_split(self, subpage_split: int) -> None:
         """Set how many kernel pages one of this layer's manager blocks spans."""
@@ -1043,6 +1053,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         use_pcp_streaming: bool = False,
         cp_kv_cache_interleave_size: int = 0,
         block_major: bool = False,
+        quantize_p: bool = False,
     ):
         ctx = get_vllm_model_wrapper_context()
         vllm_config = cast("VllmConfig | None", ctx.vllm_config)
@@ -1069,6 +1080,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            quantize_p,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1112,6 +1124,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            quantize_p,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1123,6 +1136,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         pcp_make_kwargs: dict[str, Any] = {}
         if use_pcp_streaming:
+            assert not quantize_p, "PCP streaming RPA does not support quantize_p"
             pcp_make_kwargs = dict(
                 mesh=mesh,
                 sliding_window=self.sliding_window,
@@ -1168,6 +1182,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
                         "does not support sub-page packing"
                     )
                 entry_kwargs["subpage_split"] = self._subpage_split
+            if quantize_p:
+                if "quantize_p" not in entry_params:
+                    raise NotImplementedError(
+                        f"{type(self).__name__} kernel {self._kernel_entry.__name__} "
+                        "does not support quantize_p (VLLM_TPU_ATTN_W8A8)"
+                    )
+                entry_kwargs["quantize_p"] = True
             wrapped_fn = functools.partial(
                 self._kernel_entry,
                 mesh=mesh,
@@ -1423,6 +1444,43 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._bundled_kernel_registry[registry_key] = rpa_kernel_bundled_impl
         return rpa_kernel_bundled_impl
 
+    def _w8a8_requested(self) -> bool:
+        """Whether VLLM_TPU_ATTN_W8A8 is set and this layer has an fp8 KV cache."""
+        kv_dtype = self.kv_cache_quantized_dtype
+        return (
+            envs.VLLM_TPU_ATTN_W8A8
+            and kv_dtype is not None
+            and kv_dtype.is_floating_point
+            and kv_dtype.itemsize == 1
+        )
+
+    def _w8a8_kernel_supported(self) -> bool:
+        """Whether this layer's layer-major kernel is the batched RPA kernel.
+
+        head_size == 64 is rerouted to the hd64 RPA v3 kernel inside
+        `sharded_ragged_paged_attention`, which has no quantize_p.
+        """
+        return (
+            "quantize_p" in inspect.signature(self._kernel_entry).parameters
+            and self.head_size != 64
+        )
+
+    @staticmethod
+    def _warn_w8a8_unsupported(path: str) -> None:
+        logger.warning_once(
+            "VLLM_TPU_ATTN_W8A8=1 is not supported on the %s attention path; "
+            "running it without w8a8.",
+            path,
+        )
+
+    @staticmethod
+    def _layer_q_scale(layer: AttentionLayer) -> float:
+        """The layer's static q scale, or 1.0 if it has none."""
+        q_scale = getattr(layer, "_q_scale_float", None)
+        if not q_scale:
+            return 1.0
+        return float(q_scale)
+
     def setup_bundled(
         self, layer_idx: int, bundle_device: torch.device, layer: "AttentionLayer"
     ) -> None:
@@ -1439,6 +1497,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
+        if self._w8a8_requested():
+            # The bundled kernel is RPA v3, not batched RPA.
+            self._warn_w8a8_unsupported("bundled block-major (RPA v3)")
         # Pre-allocate layer index tensor on device to avoid per-step
         # Host-to-Device copies.
         self._bundle_layer_idx_tensor = torch.tensor(
@@ -1454,6 +1515,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         before forward().
         """
         q_scale = k_scale = v_scale = None
+        self._w8a8_q_scale = None
+        self._w8a8_quantize_p = False
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
             v_scale_value = layer._v_scale_float
@@ -1472,7 +1535,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             parallel_config is not None
             and parallel_config.prefill_context_parallel_size > 1
         )
+        w8a8_requested = self._w8a8_requested()
         if pcp_configured:
+            if w8a8_requested:
+                self._warn_w8a8_unsupported("PCP streaming")
             self._validate_pcp_streaming_support(skip_kv_update)
             self.decode_query_size = 1
             self._pcp_streaming = True
@@ -1502,6 +1568,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     "DCP with HND requires the CUSTOM attention backend "
                     "and head_size != 64."
                 )
+            if w8a8_requested:
+                self._warn_w8a8_unsupported("DCP")
             dcp_group = _get_dcp_group()
             if dcp_group is not None:
                 self.dcp_world_size = int(dcp_group.world_size)
@@ -1520,12 +1588,23 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             return
 
+        if w8a8_requested:
+            if self._w8a8_kernel_supported():
+                self._w8a8_q_scale = self._layer_q_scale(layer)
+                self._w8a8_quantize_p = True
+            else:
+                self._warn_w8a8_unsupported(
+                    f"{self._kernel_entry.__name__} (head_size={self.head_size})"
+                )
+        # quantize_p is passed only when set, so the flag-off call is unchanged.
+        w8a8_kwargs = {"quantize_p": True} if self._w8a8_quantize_p else {}
         self.rpa_kernel = self._build_rpa_kernel(
-            q_scale,
+            self._w8a8_q_scale,
             k_scale,
             v_scale,
             skip_kv_update=skip_kv_update,
             block_major=self._bm_kernel,
+            **w8a8_kwargs,
         )
 
     def runs_batched_rpa_schedule(self) -> bool:
@@ -1701,14 +1780,19 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._validate_pcp_streaming_support(skip_kv_update)
             assert parallel_config is not None
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        # PCP streaming never runs w8a8 (initialize_kernel leaves these unset
+        # under PCP); the guard keeps a stray value off that kernel.
+        w8a8 = self._w8a8_quantize_p and not use_pcp_streaming
+        w8a8_kwargs = {"quantize_p": True} if w8a8 else {}
         rpa_kernel = self._build_rpa_kernel(
-            None,
+            self._w8a8_q_scale if w8a8 else None,
             layer._k_scale_float if self.kv_cache_quantized_dtype else None,
             layer._v_scale_float if self.kv_cache_quantized_dtype else None,
             skip_kv_update=skip_kv_update,
             use_pcp_streaming=use_pcp_streaming,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             block_major=self._bm_kernel,
+            **w8a8_kwargs,
         )
 
         # TODO (geyuhao) the support of this API is pending discussion.

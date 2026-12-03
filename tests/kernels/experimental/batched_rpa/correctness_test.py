@@ -223,6 +223,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_kv_seq_idx: int | None = None,
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
+        quantize_p: bool = False,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -416,6 +417,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             mask_invalid_v=mask_invalid_v,
+            quantize_p=quantize_p,
         )
         output = output[: cu_q_lens[distribution[-1]]]
 
@@ -607,6 +609,35 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+        )
+
+    @parameterized.product(
+        kv_dtype=[jnp.float8_e5m2, jnp.float8_e4m3fn],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+        q_scale=[0.5, 1.0],
+    )
+    def test_ragged_paged_attention_w8a8(self, kv_dtype, kv_layout, q_scale):
+        # w8a8: q is quantized via q_scale (qk) and p is cast to the kv dtype
+        # (pv, quantize_p). The reference keeps p in f32, so this checks that
+        # the p cast stays within the 8-bit tolerance.
+        if not jtu.is_device_tpu_at_least(version=5):
+            self.skipTest("Expect TPUv5+")
+        self._test_ragged_paged_attention(
+            [(192, 328), (128, 180), (64, 255), (1, 600)],
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            kv_dtype,
+            1000,
+            q_scale=q_scale,
+            k_scale=0.5,
+            v_scale=0.5,
+            kv_layout=kv_layout,
+            quantize_p=True,
         )
 
     @parameterized.product(

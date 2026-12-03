@@ -144,6 +144,11 @@ def flash_attention_pv(
         # workflows, we scale p to save some time.
         p = p.astype(v_sc.dtype) * v_sc
 
+    # The MXU picks its data format from the LHS operand, so casting p down to
+    # the (fp8) kv dtype is what makes this matmul run at the 8-bit rate.
+    if cfgs.serve.quantize_p:
+        p = p.astype(v.dtype)
+
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]
         pv = lax.dot(

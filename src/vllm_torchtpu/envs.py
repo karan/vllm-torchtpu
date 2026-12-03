@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
+    VLLM_TPU_ATTN_W8A8: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
@@ -1119,6 +1120,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
+    # Run both attention matmuls in 8-bit when the KV cache is fp8: quantize Q
+    # with the layer's q scale (QK) and cast softmax P to the KV dtype (PV).
+    # Changes numerics; off by default. Only the batched RPA kernel
+    # (--attention-backend CUSTOM, head_size != 64, no PCP/DCP) supports it.
+    "VLLM_TPU_ATTN_W8A8": env_bool("VLLM_TPU_ATTN_W8A8", default=False),
     # With DefaultModelLoader (dense and MoE models), evict the host page cache
     # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
     # has loaded every model (target and draft). The ranks of this engine's
